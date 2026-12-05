@@ -208,6 +208,8 @@ final class WindowRegistry: ObservableObject {
     }
 
     private var applicationObservers: [pid_t: AXObserver] = [:]
+    private var observerRetries: [pid_t: DispatchWorkItem] = [:]
+    private let observerRetryDelays: [TimeInterval] = [0.1, 0.25, 0.5, 1, 2]
     private var observedWindowClosures: [pid_t: Set<WindowID>] = [:]
     private var workspaceObservers: [NSObjectProtocol] = []
     private var permissionsCancellable: AnyCancellable?
@@ -502,6 +504,11 @@ final class WindowRegistry: ObservableObject {
         }
         workspaceObservers.removeAll()
 
+        for retry in observerRetries.values {
+            retry.cancel()
+        }
+        observerRetries.removeAll()
+
         for (_, observer) in applicationObservers {
             CFRunLoopRemoveSource(
                 CFRunLoopGetMain(),
@@ -602,19 +609,25 @@ final class WindowRegistry: ObservableObject {
 
     // MARK: - Per-app AX observer
 
-    private func installObserver(for app: NSRunningApplication) {
+    private func installObserver(for app: NSRunningApplication, attempt: Int = 0) {
         let pid = app.processIdentifier
-        guard pid > 0,
-              applicationObservers[pid] == nil else {
+        guard observationsActive, !app.isTerminated, shouldTrack(app), pid > 0,
+              observerRetries[pid] == nil,
+              applicationObservers[pid] == nil || attempt > 0 else {
             return
         }
 
-        var observer: AXObserver?
-        let createStatus = AXObserverCreate(pid, axObserverCallback, &observer)
-        guard createStatus == .success, let observer else {
-            return
+        var candidate = applicationObservers[pid]
+        if candidate == nil {
+            let createStatus = AXObserverCreate(pid, axObserverCallback, &candidate)
+            guard createStatus == .success else {
+                if createStatus == .cannotComplete {
+                    retryObserver(for: app, attempt: attempt)
+                }
+                return
+            }
         }
-
+        guard let observer = candidate else { return }
         applicationObservers[pid] = observer
 
         let appElement = AXUIElementCreateApplication(pid)
@@ -635,18 +648,44 @@ final class WindowRegistry: ObservableObject {
             kAXApplicationShownNotification as CFString,
         ]
 
+        var needsRetry = false
         for name in notifications {
-            _ = AXObserverAddNotification(observer, appElement, name, context)
+            if AXObserverAddNotification(observer, appElement, name, context) == .cannotComplete {
+                needsRetry = true
+            }
         }
-
+        // AWT can announce its process before its AX server is ready. Creating
+        // an observer succeeds then, but its subscriptions fail. Do not
+        // treat that observer as fully installed: retry only this app, for a
+        // bounded time. Retain successful subscriptions while retrying others.
         CFRunLoopAddSource(
             CFRunLoopGetMain(),
             AXObserverGetRunLoopSource(observer),
             .commonModes
         )
+        if needsRetry {
+            retryObserver(for: app, attempt: attempt)
+        }
+    }
+
+    private func retryObserver(for app: NSRunningApplication, attempt: Int) {
+        guard attempt < observerRetryDelays.count else { return }
+        let pid = app.processIdentifier
+        let retry = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.observerRetries[pid] = nil
+            guard self.observationsActive, !app.isTerminated else { return }
+            self.installObserver(for: app, attempt: attempt + 1)
+            // Recover windows created while AX subscriptions were unavailable,
+            // including their current frame and per-window destruction events.
+            self.syncWindows(for: pid)
+        }
+        observerRetries[pid] = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + observerRetryDelays[attempt], execute: retry)
     }
 
     private func removeObserver(for pid: pid_t) {
+        observerRetries.removeValue(forKey: pid)?.cancel()
         observedWindowClosures.removeValue(forKey: pid)
         guard let observer = applicationObservers.removeValue(forKey: pid) else {
             return
