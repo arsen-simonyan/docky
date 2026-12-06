@@ -127,6 +127,10 @@ final class WindowRegistry: ObservableObject {
     /// The associated value is `AppWindow.windowIdentifier`.
     let previewInvalidations = PassthroughSubject<String, Never>()
 
+    /// Native zoom can keep animating after AX reports its final frame.
+    /// Keep geometry notifications available even when the snapshot is unchanged.
+    let geometryChanges = PassthroughSubject<WindowID, Never>()
+
     /// Actual window events, separate from visibility and snapshot changes.
     let windowLifecycleEvents = PassthroughSubject<WindowLifecycleEvent, Never>()
 
@@ -427,6 +431,12 @@ final class WindowRegistry: ObservableObject {
                     Self.logger.error("Failed to restore AXEnhancedUserInterface for pid \(window.processIdentifier, privacy: .public): AXError \(result.rawValue, privacy: .public)")
                 }
             }
+        }
+
+        // A size-only adjustment needs neither a move nor a second size write.
+        if let currentOrigin = pointAttribute(kAXPositionAttribute as CFString, of: element),
+           currentOrigin == origin {
+            return AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, sizeValue) == .success
         }
 
         // Shrink before moving so a maximized window can fit at its new origin.
@@ -739,6 +749,7 @@ final class WindowRegistry: ObservableObject {
 
         case kAXWindowMovedNotification:
             updateFrameOrSync(element: element, pid: pid)
+            geometryChanges.send(WindowID(element: element))
 
         case kAXWindowResizedNotification:
             // Aspect ratio likely changed; the cached thumbnail will look
@@ -749,6 +760,7 @@ final class WindowRegistry: ObservableObject {
                 previewInvalidations.send(resized.windowIdentifier)
             }
             updateFrameOrSync(element: element, pid: pid)
+            geometryChanges.send(target)
 
         case kAXTitleChangedNotification:
             updateTitleOrSync(element: element, pid: pid)
